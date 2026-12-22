@@ -18,60 +18,48 @@ has_raid() {
   [[ $types =~ (_raid_member|zfs_member) ]]
 }
 
-# True if the disk holds a filesystem listed by UUID in Files/fstab.extra.
-holds_listed_data() {
-  local extra=$REPO_ROOT/Files/fstab.extra uuids uuid
-  [[ -f $extra ]] || return 1
-  uuids=$(lsblk -nro UUID "$1") || die "Cannot inspect $1. Refusing to continue."
-  while read -r uuid; do
-    if [[ -n $uuid ]] && grep -qi "^[[:space:]]*UUID=$uuid[[:space:]]" "$extra"; then return 0; fi
-  done <<< "$uuids"
-  return 1
-}
-
-# Validates Files/fstab.extra before anything is erased. A mistyped UUID would
-# leave its disk unprotected, so every listed one must exist.
-check_extra_uuids() {
-  local extra=$REPO_ROOT/Files/fstab.extra source target rest seen=" "
-  local fields='^[a-z0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+[0-9][[:space:]]+[0-9]$'
-  [[ -f $extra ]] || return 0
-  while read -r source target rest || [[ -n $source ]]; do
-    [[ -z $source || $source == \#* ]] && continue
-    [[ $source =~ ^UUID=[A-Fa-f0-9-]+$ && $target =~ ^/mnt/[A-Za-z0-9_-]+$ && $rest =~ $fields ]] ||
-      die "Bad line in $extra: $source $target $rest"
-    [[ $seen != *" $source "* && $seen != *" $target "* ]] || die "Duplicate entry in $extra: $source $target"
-    seen+="$source $target "
-    blkid -U "${source#UUID=}" >/dev/null ||
-      die "UUID not found: $source\nIf it is on the RAID, check /proc/mdstat, run 'mdadm --assemble --scan', then retry."
-  done < "$extra"
-}
-
 select_disk() {
-  local live_src live_disks rows safe=() row names choice
+  local live_src rows row names choice name
   live_src=$(findmnt -rno SOURCE /run/artix/bootmnt 2>/dev/null || true)
   [[ -n $live_src ]] || die "Cannot identify installation media. Refusing to continue."
-  live_disks=" $(lsblk -nsro NAME,TYPE "$live_src" 2>/dev/null | awk '$2=="disk" {printf "%s ", $1}' || true)"
+  LIVE_DISKS=" $(lsblk -nsro NAME,TYPE "$live_src" 2>/dev/null | awk '$2=="disk" {printf "%s ", $1}' || true)"
 
-  mapfile -t rows < <(lsblk -dno NAME,SIZE,PTTYPE,MODEL,TYPE |
-    awk -v live="$live_disks" '$NF=="disk" && $1!~/^(loop|ram|zram)/ && !index(live, " " $1 " ") {$NF=""; print}')
+  mapfile -t rows < <(lsblk -dno NAME,TYPE | awk -v live="$LIVE_DISKS" \
+    '$2=="disk" && $1!~/^(loop|ram|zram)|boot[0-9]$/ && !index(live, " " $1 " ") {print $1}')
+  ((${#rows[@]})) || die "No disks detected."
 
-  for row in "${rows[@]}"; do
-    if has_raid "/dev/${row%% *}"; then
-      warn "Protected (RAID member): /dev/${row%% *}"
-    elif holds_listed_data "/dev/${row%% *}"; then
-      warn "Protected (listed in fstab.extra): /dev/${row%% *}"
-    else
-      safe+=("$row")
-    fi
+  printf 'Available disks:\n'
+  for name in "${rows[@]}"; do
+    printf '\n/dev/%s  %s\n' "$name" "$(lsblk -dno SIZE,MODEL "/dev/$name" | xargs)"
+    lsblk -no NAME,SIZE,FSTYPE,LABEL "/dev/$name" | sed 's/^/    /'
+    if has_raid "/dev/$name"; then warn "/dev/$name is a RAID member (protected)"; fi
   done
-  ((${#safe[@]})) || die "No installable disks detected."
-  printf 'Available disks:\n'; printf '  %s\n' "${safe[@]}"
 
-  names=("${safe[@]%% *}")
-  grep -qs "^[[:space:]]*UUID=" "$REPO_ROOT/Files/fstab.extra" || warn "No UUID= entries in Files/fstab.extra: non-RAID data disks are NOT protected."
-  read -rp "Disk to erase (type its name): " choice
-  [[ " ${names[*]} " == *" $choice "* ]] || die "Invalid disk: $choice"
+  echo
+  read -rp "Disk to install on (type its name): " choice
+  names=" ${rows[*]} "
+  [[ $choice != *" "* && -n $choice && $names == *" $choice "* ]] || die "Invalid disk: $choice"
   DISK=/dev/$choice
+}
+
+# Blank disk: y/N. Data: type "ERASE sda". RAID member: type "ERASE RAID sda".
+confirm_erase() {
+  local name=${DISK#/dev/} phrase answer content
+  ERASE_RAID=false
+  content=$(lsblk -nro FSTYPE,PTTYPE "$DISK") || die "Cannot inspect $DISK."
+  if has_raid "$DISK"; then
+    phrase="ERASE RAID $name"
+    warn "$DISK belongs to a RAID. Erasing it removes a member and can destroy the array."
+  elif [[ -n ${content//[[:space:]]/} ]]; then
+    phrase="ERASE $name"
+    warn "$DISK already contains data. All of it will be lost, including /home."
+  else
+    confirm_wipe "Erase blank disk $DISK?"
+    return
+  fi
+  read -rp "Type '$phrase' to continue: " answer
+  [[ $answer == "$phrase" ]] || die "Aborted."
+  [[ $phrase != "ERASE RAID "* ]] || ERASE_RAID=true
 }
 
 check_disk_unused() {
@@ -84,8 +72,74 @@ check_disk_unused() {
   done)
   [[ -z $swaps ]] || die "Selected disk contains active swap:\n$swaps"
 
-  if has_raid "$DISK"; then die "$DISK contains RAID metadata. Refusing to erase it."; fi
-  if holds_listed_data "$DISK"; then die "$DISK holds data listed in fstab.extra. Refusing to erase it."; fi
+  if [[ $ERASE_RAID != true ]] && has_raid "$DISK"; then die "$DISK contains RAID metadata. Refusing to erase it."; fi
+}
+
+# Runs only after "ERASE RAID": stop arrays on the disk and clear old signatures.
+release_raid() {
+  local dev arrays parts
+  arrays=$(lsblk -nrpo NAME "$DISK" | awk '/^\/dev\/md[0-9]+$/' | sort -u)
+  for dev in $arrays; do
+    mdadm --stop "$dev" || die "Could not stop $dev. Nothing was erased on $DISK."
+  done
+  parts=$(lsblk -nrpo NAME,TYPE "$DISK" | awk '$2=="part" {print $1}')
+  for dev in $parts; do wipefs -af "$dev" >/dev/null; done
+}
+
+# Asks where to mount existing filesystems. Nothing on them is modified.
+plan_mounts() {
+  local devs dev type uuid label target default seen=" " used=" " own
+  MOUNT_LINES=() MOUNT_DIRS=() MOUNT_PKGS=()
+  own=" $(lsblk -nrpo NAME "$DISK" | tr '\n' ' ') "
+  for dev in $LIVE_DISKS; do own+="$(lsblk -nrpo NAME "/dev/$dev" | tr '\n' ' ') "; done
+  mapfile -t devs < <(lsblk -nrpo NAME | sort -u)
+
+  for dev in "${devs[@]}"; do
+    [[ $own != *" $dev "* ]] || continue
+    type=$(blkid -s TYPE -o value "$dev" 2>/dev/null || true)
+    case $type in ext2|ext3|ext4|xfs|btrfs|exfat|ntfs) ;; *) continue ;; esac
+    uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null || true)
+    [[ -n $uuid && $seen != *" $uuid "* ]] || continue
+    seen+="$uuid "
+    label=$(blkid -s LABEL -o value "$dev" 2>/dev/null || true)
+
+    default=-
+    if [[ $(lsblk -dno TYPE "$dev") == raid* ]]; then
+      default=/mnt/${label//[^A-Za-z0-9_-]/_}
+      [[ $default != /mnt/ ]] || default=/mnt/raid-${uuid:0:8}
+    fi
+    printf '\nFound %s: %s %s %s\n' "$dev" "$type" "$(lsblk -dno SIZE "$dev" | xargs)" "$label"
+    while true; do
+      target=$(prompt_default "Mount at /mnt/<name> ('-' to skip)" "$default")
+      [[ $target == - ]] && break
+      if [[ $target =~ ^/mnt/[A-Za-z0-9_-]+$ && $used != *" $target "* ]]; then break; fi
+      warn "Use an unused path such as /mnt/data."
+    done
+    [[ $target != - ]] || continue
+    used+="$target "
+
+    local fstype=$type pass=0
+    case $type in
+      ext*)  pass=2 ;;
+      ntfs)  fstype=ntfs3 ;;
+      xfs)   MOUNT_PKGS+=(xfsprogs) ;;
+      btrfs) MOUNT_PKGS+=(btrfs-progs) ;;
+    esac
+    MOUNT_DIRS+=("$target")
+    MOUNT_LINES+=("UUID=$uuid $target $fstype defaults,nofail 0 $pass")
+  done
+}
+
+# Adds the chosen mounts and records existing RAID arrays on the new system.
+restore_storage() {
+  local i
+  for i in "${!MOUNT_LINES[@]}"; do
+    mkdir -p "$MOUNT_ROOT${MOUNT_DIRS[i]}"
+    printf '%s\n' "${MOUNT_LINES[i]}" >> "$MOUNT_ROOT/etc/fstab"
+  done
+  if has_raid; then
+    mdadm --examine --scan >> "$MOUNT_ROOT/etc/mdadm.conf" || warn "Could not record arrays in mdadm.conf."
+  fi
 }
 
 match_entry() {
@@ -161,6 +215,7 @@ partition_and_mount() {
 
   umount -R "$MOUNT_ROOT" 2>/dev/null || true
   check_disk_unused
+  if [[ $ERASE_RAID == true ]]; then release_raid; fi
   wipefs -af "$DISK" >/dev/null
   sfdisk --quiet --wipe always --wipe-partitions always "$DISK" <<EOF
 label: $table_type
@@ -197,24 +252,13 @@ install_base_system() {
   [[ $INSTALL_GRAPHICAL == false ]] && pkgs+=(neovim git)
   [[ $FIRMWARE == UEFI ]] && pkgs+=(efibootmgr)
   if has_raid; then pkgs+=(mdadm); fi
+  pkgs+=("${MOUNT_PKGS[@]}")
   case $(grep -m1 vendor_id /proc/cpuinfo) in
     *Intel*) pkgs+=(intel-ucode) ;;
     *AMD*)   pkgs+=(amd-ucode) ;;
   esac
   basestrap "$MOUNT_ROOT" "${pkgs[@]}"
   fstabgen -U "$MOUNT_ROOT" > "$MOUNT_ROOT/etc/fstab"
-}
-
-# Appends your own mounts (e.g. the RAID) from Files/fstab.extra, if present.
-add_extra_mounts() {
-  local extra=$REPO_ROOT/Files/fstab.extra source target rest
-  [[ -f $extra ]] || return 0
-  while read -r source target rest || [[ -n $source ]]; do
-    [[ -z $source || $source == \#* ]] && continue
-    [[ $source == UUID=* && $target == /* && -n $rest ]] || die "Bad line in $extra: $source $target $rest"
-    mkdir -p "$MOUNT_ROOT$target"
-    printf '%s %s %s\n' "$source" "$target" "$rest" >> "$MOUNT_ROOT/etc/fstab"
-  done < "$extra"
 }
 
 configure_base_system() {
@@ -283,9 +327,14 @@ main() {
   [[ -d /sys/firmware/efi ]] && FIRMWARE=UEFI || FIRMWARE=BIOS
 
   step "Selecting installation disk"
-  check_extra_uuids
+  if command -v mdadm >/dev/null; then
+    mdadm --assemble --scan --readonly >/dev/null 2>&1 || true
+    udevadm settle
+  elif has_raid; then
+    die "RAID found but mdadm is missing. Run: pacman -Sy mdadm"
+  fi
   select_disk
-  confirm_wipe "Erase all data on $DISK?"
+  confirm_erase
   select_installation_type
 
   step "Selecting timezone"
@@ -299,12 +348,14 @@ main() {
   read_password ROOT_PASS "Root password"
   read_password USER_PASS "Password for $NEW_USERNAME"
 
+  step "Selecting existing storage to mount"
+  plan_mounts
   compute_layout_sizes
   step "Partitioning disk"
   partition_and_mount
   step "Installing base system"
   install_base_system
-  add_extra_mounts
+  restore_storage
   step "Configuring base system"
   configure_base_system
   if [[ $INSTALL_GRAPHICAL == true ]]; then
