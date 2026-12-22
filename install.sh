@@ -88,7 +88,7 @@ release_raid() {
 
 # Asks where to mount existing filesystems. Nothing on them is modified.
 plan_mounts() {
-  local devs dev type uuid label target default seen=" " used=" " own
+  local devs dev type uuid label target seen=" " used=" " own
   MOUNT_LINES=() MOUNT_DIRS=() MOUNT_PKGS=()
   own=" $(lsblk -nrpo NAME "$DISK" | tr '\n' ' ') "
   for dev in $LIVE_DISKS; do own+="$(lsblk -nrpo NAME "/dev/$dev" | tr '\n' ' ') "; done
@@ -103,18 +103,22 @@ plan_mounts() {
     seen+="$uuid "
     label=$(blkid -s LABEL -o value "$dev" 2>/dev/null || true)
 
-    default=-
-    if [[ $(lsblk -dno TYPE "$dev") == raid* ]]; then
-      default=/mnt/${label//[^A-Za-z0-9_-]/_}
-      [[ $default != /mnt/ ]] || default=/mnt/raid-${uuid:0:8}
-    fi
     printf '\nFound %s: %s %s %s\n' "$dev" "$type" "$(lsblk -dno SIZE "$dev" | xargs)" "$label"
-    while true; do
-      target=$(prompt_default "Mount at /mnt/<name> ('-' to skip)" "$default")
-      [[ $target == - ]] && break
-      if [[ $target =~ ^/mnt/[A-Za-z0-9_-]+$ && $used != *" $target "* ]]; then break; fi
-      warn "Use an unused path such as /mnt/data."
-    done
+
+    # Filesystems on RAID (including partitions of an array) are mounted automatically.
+    if [[ $(lsblk -nsro TYPE "$dev") == *raid* ]]; then
+      target=/mnt/${label//[^A-Za-z0-9_-]/_}
+      [[ $target != /mnt/ ]] || target=/mnt/raid-${uuid:0:8}
+      [[ $used != *" $target "* ]] || target+=-${uuid:0:8}
+      step "RAID filesystem will be mounted at $target"
+    else
+      while true; do
+        target=$(prompt_default "Mount at /mnt/<name> ('-' to skip)" -)
+        [[ $target == - ]] && break
+        if [[ $target =~ ^/mnt/[A-Za-z0-9_-]+$ && $used != *" $target "* ]]; then break; fi
+        warn "Use an unused path such as /mnt/data."
+      done
+    fi
     [[ $target != - ]] || continue
     used+="$target "
 
@@ -332,6 +336,11 @@ main() {
     udevadm settle
   elif has_raid; then
     die "RAID found but mdadm is missing. Run: pacman -Sy mdadm"
+  fi
+  if grep -qsE 'inactive|\[[U_]*_[U_]*\]' /proc/mdstat; then
+    warn "A RAID is degraded or inactive. It will not be repaired, and an inactive one will not be mounted."
+    cat /proc/mdstat
+    read -rp "Press Enter to continue, Ctrl+C to stop: "
   fi
   select_disk
   confirm_erase
