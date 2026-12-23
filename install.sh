@@ -50,10 +50,31 @@ prepare_raid() {
   elif has_raid; then
     die "RAID found but mdadm is missing. Run: pacman -Sy mdadm"
   fi
-  grep -qsE 'inactive|\[[U_]*_[U_]*\]' /proc/mdstat || return 0
-  warn "A RAID is degraded or inactive. It will not be repaired, and an inactive one will not be mounted."
-  cat /proc/mdstat
-  ask "Press Enter to continue, Ctrl+C to stop" >/dev/null
+  offer_degraded_arrays
+}
+
+find_degraded_arrays() {
+  [[ ! -r /proc/mdstat ]] || awk '/^md/ {array = $1; if ($3 == "inactive") print array}
+    /\[[U_]*_[U_]*\]/ {print array}' /proc/mdstat
+}
+
+start_array() {
+  grep -q "^$1 : active" /proc/mdstat || mdadm --run "/dev/$1" || return 1
+  echo frozen > "/sys/block/$1/md/sync_action" || return 1
+  mdadm --readwrite "/dev/$1" 2>/dev/null || true
+}
+
+offer_degraded_arrays() {
+  local array reply
+  for array in $(find_degraded_arrays); do
+    warn "The RAID array /dev/$array is degraded."
+    printf 'Some disks are missing or unavailable.\n\nStarting it may reduce redundancy.\n\n'
+    reply=$(ask "Start the degraded array? [y/N]")
+    [[ $reply == [yY] ]] && start_array "$array" && continue
+    [[ $reply != [yY] ]] || warn "Could not start /dev/$array."
+    mdadm --stop "/dev/$array" || warn "Could not stop /dev/$array."
+  done
+  udevadm settle
 }
 
 find_live_disks() {
