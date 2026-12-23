@@ -85,7 +85,7 @@ find_live_disks() {
 
 list_disks() {
   lsblk -dno NAME,TYPE | awk -v live=" $LIVE_DISKS " \
-    '$2 == "disk" && $1 !~ /^(loop|ram|zram)|boot[0-9]$/ && !index(live, " " $1 " ") {print $1}'
+    '$2 == "disk" && $1 !~ /^(loop|ram|zram|fd)|boot[0-9]$/ && !index(live, " " $1 " ") {print $1}'
 }
 
 show_disk() {
