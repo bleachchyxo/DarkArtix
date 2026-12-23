@@ -1,114 +1,101 @@
 DarkArtix
 =========
 
-A minimal Artix Linux setup built around runit, dwm, st, and dmenu.
+A minimal Artix Linux installer built around runit, dwm, st and dmenu.
 
-DarkArtix is a collection of scripts and configuration files for installing
-and setting up my preferred Artix Linux environment. It uses runit instead
-of systemd and a minimal suckless-based graphical environment.
+**Warning:** the installer erases the disk you choose, including `/home`.
+Back up anything you care about first.
 
 Features
 --------
 
-- Artix Linux
-- runit
-- dwm
-- st
-- dmenu
-- Xorg
+- Artix Linux with runit, UEFI or BIOS
+- Optional graphical environment: Xorg, dwm, st, dmenu, dunst and ALSA
 - NetworkManager
-- ALSA
-- dunst
-- Custom shell configuration
-- Automated disk partitioning and base-system installation
+- Keeps existing Linux software RAID (`mdadm`) and mounts it on the new system
+- Asks before erasing a disk that holds data or belongs to a RAID
+
+Requirements
+------------
+
+- The Artix Linux runit ISO on a USB drive (or attached to a VM)
+- An internet connection
+- A target disk of at least 8 GB (40 GB or more for the graphical environment)
 
 Installation
 ------------
 
-Requirements
+Boot the ISO, then run:
 
-- An Artix Linux ISO using runit
-- A USB flash drive or other installation media
-- An internet connection
-- A target disk
+    sudo pacman -Sy git
+    git clone https://github.com/bleachchyxo/DarkArtix.git
+    cd DarkArtix
+    sudo bash install.sh
 
-WARNING: install.sh will erase the selected disk.
+Choose option `2` to include the graphical environment. When the installer
+finishes, reboot and remove the installation media.
 
-1. Boot the Artix Linux ISO.
+To add the graphical environment to an existing base system, run this from a
+clone of the repository:
 
-2. Clone the repository:
+    sudo bash graphical.sh
 
-   git clone https://github.com/bleachchyxo/DarkArtix.git
-   cd DarkArtix
+It upgrades the system and replaces your `~/.xinitrc`.
 
-3. Run the installer:
+Disks and RAID
+--------------
 
-   sudo ./install.sh
+The installer suggests a disk when it finds a likely one. **Check its size and
+model before confirming**, especially on dual-boot machines.
 
-4. Follow the prompts to select the disk, timezone, hostname,
-   username, and passwords.
+| Selected disk | Confirmation       |
+|---------------|--------------------|
+| Blank         | `y`                |
+| Has data      | `ERASE sda`        |
+| RAID member   | `ERASE RAID sda`   |
 
-5. When installation finishes, reboot and remove the installation media.
+The new system is split into boot, root and `/home` partitions.
 
-Environment Setup
------------------
+ext2, ext3, ext4, XFS, Btrfs, exFAT and NTFS filesystems are detected. Those
+on a RAID are mounted automatically at `/mnt/<label>` (`/mnt/raid-<id>` without
+a label). For other data disks, the installer asks where to mount them (`-`
+skips).
 
-After booting into the newly installed Artix system, clone the repository
-again if necessary and run:
+### Degraded arrays
 
-   sudo ./setup-environment.sh
+If an array is missing a disk, the installer asks whether to start it. The
+default is no. Starting it does not repair it.
 
-The script installs Xorg and the required packages, builds dwm, st, and
-dmenu, configures ALSA and Xinit, and installs the included configuration
-files.
+To return an outdated disk to a RAID1 array, check the names with `lsblk` and
+`sudo mdadm --detail /dev/mdX`, then run:
 
-After the environment setup is complete, reboot or run:
+    sudo mdadm --add /dev/mdX /dev/sdY
 
-   startx
+**This overwrites the added disk with the array's data.** A connected spare
+disk may also start rebuilding on its own after reboot.
 
-Architecture
-------------
+Tested
+------
 
-DarkArtix is split into two stages:
+Tested in QEMU virtual machines, not yet on physical hardware:
 
-    Artix ISO
-        |
-        v
-    install.sh
-        |
-        v
-    Base Artix + runit
-        |
-        v
-    setup-environment.sh
-        |
-        v
-    Xorg + dwm + st + dmenu
-        |
-        v
-    DarkArtix desktop
+- UEFI and BIOS installation
+- RAID1 on whole disks and on partitions, healthy and degraded
+- RAID6 with six disks
+- Deliberate RAID erasure
+- Manual recovery of an outdated RAID1 member
 
-Repository Structure
+Not supported
+-------------
+
+- Installing the operating system onto a RAID
+- Setting up LVM, encrypted volumes, ZFS or motherboard RAID
+
+Repository structure
 --------------------
 
     .
-    ├── install.sh
-    ├── setup-environment.sh
-    ├── Files/
-    │   └── xinitrc
+    ├── install.sh      base system
+    ├── graphical.sh    graphical environment
+    ├── Files/          configuration files
     └── README.md
-
-Notes
------
-
-This project is primarily intended for my own Artix Linux installation
-workflow. Hardware compatibility and configuration may vary between
-systems.
-
-The installer is destructive: always verify the selected disk before
-continuing.
-
-License
--------
-
-See the LICENSE file for licensing information.
